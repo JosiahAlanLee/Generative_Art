@@ -659,6 +659,9 @@ async function updatePreview(job) {
 }
 function updateButtons() {
   const job = currentJob;
+  const bundle = $("download-bundle");
+  bundle.hidden = !job || job.status !== "succeeded";
+  if (job) bundle.href = `/api/jobs/${encodeURIComponent(job.id)}/bundle`;
   $("cancel").disabled = !job || !ACTIVE.has(job.status);
   $("use-recipe").disabled = !job;
   let why = "";
