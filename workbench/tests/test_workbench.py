@@ -1,6 +1,8 @@
 """Run from repo root: python -m unittest discover -s workbench/tests -v."""
+import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -17,8 +19,10 @@ import unittest
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 import xml.etree.ElementTree as ET
+import zipfile
 
 from workbench import adapters
+from workbench.bundle import build_bundle
 from workbench.server import Jobs, contained, handler, merged_layers, restore_layer_order, vpype_layers
 
 INK = '{http://www.inkscape.org/namespaces/inkscape}label'
@@ -140,6 +144,39 @@ class VpypeLayerTests(unittest.TestCase):
             self.assertEqual((Path(t) / 'again.svg').read_bytes(), same)
 
 
+class BundleTests(unittest.TestCase):
+    def test_deterministic_bundle_contains_recipe_sources_dependencies_and_hashes(self):
+        job = dict(id='a' * 32, created='2026-10-22T00:00:00+00:00', status='succeeded',
+                   returncode=0, recipe=dict(generator='driftless', params=dict(seed='seed-42')),
+                   command=['node', 'cli.js', '--seed', 'seed-42'], directory='/private/workstation/job')
+        args = (job,
+                [('artifacts/plate.svg', b'<svg/>'), ('job.log', b'rendered\n')],
+                [('engine.js', b'const seed = 42;\n')],
+                [('requirements-tests.txt', b'example==1.0\n')])
+        first = build_bundle(*args)
+        second = build_bundle(*args)
+        self.assertEqual(first, second, 'bundle bytes must be deterministic')
+        with zipfile.ZipFile(io.BytesIO(first)) as archive:
+            self.assertEqual(set(archive.namelist()), {
+                'manifest.json', 'recipe.json', 'artifacts/plate.svg', 'job.log',
+                'sources/engine.js', 'dependencies/requirements-tests.txt',
+            })
+            manifest = json.loads(archive.read('manifest.json'))
+            self.assertEqual(manifest['recipe']['params']['seed'], 'seed-42')
+            self.assertEqual(manifest['artifacts'][0]['sha256'], hashlib.sha256(b'<svg/>').hexdigest())
+            self.assertEqual(manifest['sources']['engine.js']['sha256'],
+                             hashlib.sha256(b'const seed = 42;\n').hexdigest())
+            self.assertEqual(json.loads(archive.read('recipe.json'))['params']['seed'], 'seed-42')
+            self.assertNotIn(b'/private/workstation', archive.read('manifest.json'))
+            self.assertTrue(all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist()))
+
+    def test_bundle_rejects_unsafe_and_duplicate_paths(self):
+        job = dict(id='b', status='succeeded', recipe=dict(generator='farm', params={'seed': 2}))
+        for artifacts in [[('../secret', b'x')], [('a', b'1'), ('a', b'2')]]:
+            with self.subTest(artifacts=artifacts), self.assertRaises(ValueError):
+                build_bundle(job, artifacts, [], [])
+
+
 class QueueTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='workbench test ')
@@ -177,6 +214,25 @@ class QueueTests(unittest.TestCase):
         launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
         launcher.chmod(0o755)
         return str(launcher)
+
+    def test_job_bundle_verifies_recorded_source_revision(self):
+        job_id = self.fake_job(plate_svg([('1-key', '#161918')]))
+        root = Path(self.tmp.name)
+        source = root / 'engine.js'
+        source.write_bytes(b'const seed = 42;\n')
+        (root / 'requirements-tests.txt').write_bytes(b'example==1.0\n')
+        self.jobs.jobs[job_id]['source_sha256'] = {
+            'engine.js': hashlib.sha256(source.read_bytes()).hexdigest()
+        }
+        with patch('workbench.server.adapters.ROOT', root):
+            data = self.jobs.reproducibility_bundle(job_id)
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(archive.read('sources/engine.js'), source.read_bytes())
+                self.assertEqual(archive.read('dependencies/requirements-tests.txt'), b'example==1.0\n')
+                self.assertEqual(archive.read('artifacts/plate.svg'), (root / job_id / 'artifacts/plate.svg').read_bytes())
+            source.write_bytes(b'// changed after render\n')
+            with self.assertRaisesRegex(ValueError, 'changed after rendering'):
+                self.jobs.reproducibility_bundle(job_id)
 
     @unittest.skipUnless(POSIX, 'the stand-in vpype is a shell script')
     def test_vpype_copy_keeps_layer_order_and_leaves_the_server_responsive(self):
@@ -337,6 +393,36 @@ class QueueTests(unittest.TestCase):
 
 
 class HTTPTests(unittest.TestCase):
+    def test_reproducibility_bundle_endpoint(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            jobs = Jobs(root)
+            job_id = 'e' * 32
+            output = root / job_id / 'artifacts'
+            output.mkdir(parents=True)
+            (output / 'plate.svg').write_bytes(b'<svg/>')
+            jobs.jobs[job_id] = dict(id=job_id, created='2026-10-22T00:00:00+00:00',
+                status='succeeded', recipe=dict(generator='driftless', params={'seed': 'http-7'}),
+                command=[], cwd='', output=str(output), directory=str(output.parent),
+                files=[], source_sha256={}, error=None, returncode=0)
+            server = ThreadingHTTPServer(('127.0.0.1', 0), handler(jobs, 'test-token', 0))
+            port = server.server_address[1]
+            server.RequestHandlerClass = handler(jobs, 'test-token', port)
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            try:
+                with patch('workbench.server.adapters.ROOT', root):
+                    conn = http.client.HTTPConnection('127.0.0.1', port)
+                    conn.request('GET', f'/api/jobs/{job_id}/bundle')
+                    response = conn.getresponse(); body = response.read(); conn.close()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader('Content-Type'), 'application/zip')
+                self.assertIn('attachment', response.getheader('Content-Disposition'))
+                with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                    self.assertEqual(json.loads(archive.read('recipe.json'))['params']['seed'], 'http-7')
+                    self.assertEqual(archive.read('artifacts/plate.svg'), b'<svg/>')
+            finally:
+                server.shutdown(); server.server_close(); thread.join(); jobs.close()
+
     def test_local_origin_token_and_file_confinement(self):
         with tempfile.TemporaryDirectory() as t:
             jobs = Jobs(Path(t))

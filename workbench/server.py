@@ -22,6 +22,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from . import adapters
+from .bundle import build_bundle
 
 STATIC = Path(__file__).parent / 'static'
 # Fixed types rather than mimetypes: a Windows registry that maps .js to text/plain would
@@ -334,6 +335,34 @@ class Jobs:
             raise ValueError('not a job artifact')
         return contained(self.root / job_id, relative)
 
+    def reproducibility_bundle(self, job_id):
+        """Package the exact recorded inputs and outputs, refusing stale sources."""
+        with self.lock:
+            job = self.snapshot(job_id)
+            files = self.files(job_id)
+        if job['status'] != 'succeeded':
+            raise ValueError('a reproducibility bundle requires a successful render')
+        directory = Path(job['directory'])
+        artifacts = []
+        for record in files:
+            relative = record['path']
+            if relative == 'recipe.json':
+                continue  # build_bundle writes the canonical copy exactly once.
+            path = contained(directory, relative)
+            artifacts.append((relative, path.read_bytes()))
+
+        sources = []
+        source_root = directory / 'workspace' if job['recipe']['generator'] == 'infernal' else adapters.ROOT
+        for relative, expected in sorted(job.get('source_sha256', {}).items()):
+            data = contained(source_root, relative).read_bytes()
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != expected:
+                raise ValueError(f'source changed after rendering: {relative}; rerender before bundling')
+            sources.append((relative, data))
+
+        dependencies = [(p.name, p.read_bytes()) for p in sorted(adapters.ROOT.glob('requirements*.txt'))]
+        return build_bundle(job, artifacts, sources, dependencies)
+
     def kill(self):
         if self.process and self.process.poll() is None:
             if os.name == 'nt':
@@ -493,6 +522,10 @@ def handler(jobs, token, port, instance=None):
                             with file.open('rb') as stream:
                                 stream.seek(max(0, file.stat().st_size - 65536)); data = stream.read()
                         return self.send(data, kind='text/plain; charset=utf-8')
+                    if parts[3] == 'bundle' and len(parts) == 4:
+                        data = jobs.reproducibility_bundle(job_id)
+                        return self.send(data, kind='application/zip',
+                                         attachment=f'{job_id}-reproducibility.zip')
                     if parts[3] == 'files':
                         file = jobs.artifact(job_id, '/'.join(parts[4:]))
                         return self.send_file(file, download=url.query == 'download')

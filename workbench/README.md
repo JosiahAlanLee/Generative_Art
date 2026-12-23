@@ -78,6 +78,14 @@ shell without changing the generators.
    latest 64 KiB, with a full download available. Files from failed/cancelled jobs
    remain available for diagnosis. No installation, package updates or application
    launch commands are accepted from the browser.
+6. **Download reproducibility bundle** on a successful job returns a deterministic
+   ZIP containing `manifest.json`, the exact `recipe.json` (including its seed),
+   logs and artifacts, recorded source revisions, root requirements files, and
+   SHA-256/size records. Absolute workstation paths and `job.json` are excluded.
+   If a recorded source has changed since the render, bundling stops and asks for
+   a rerender rather than mislabeling new source as the used revision. Matching
+   hashes identify inputs but do not promise identical output across platforms or
+   runtime versions; the manifest records Python and platform details.
 
 Driftless exposes its existing page formats, landscape/bleed, palette/strength,
 nib, text zone, density, imperfection, motif weights, subject, season, light and
@@ -206,7 +214,8 @@ node --check workbench/static/app.js
 The workbench tests cover recipe validation (including the engine and nib
 arguments), source isolation, separate runtime argv, clearing inherited scene
 flags, path confinement, Host/Origin/token checks, the server instance id, the
-short history list and fixed static content types, process failure/restart,
+short history list and fixed static content types, deterministic reproducibility
+bundles and stale-source refusal, process failure/restart,
 cancellation, a repeated real Driftless render and a real Farm SVG/PNG/OBJ/JSON
 render. For vpype they cover the layer-number rule, which merges are allowed, the
 layer-order restore, the paper-layer refusal and that status reads stay
