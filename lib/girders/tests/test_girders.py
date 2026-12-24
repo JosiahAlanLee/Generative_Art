@@ -175,6 +175,41 @@ class SupportTests(unittest.TestCase):
         self.assertEqual(validate(scene), [])
 
 
+class DamagedSceneTests(unittest.TestCase):
+    """The array checks must still name the one member that is wrong."""
+
+    def setUp(self):
+        self.scene = generate(seed=1, preset="ruin", scale="small")
+
+    def test_each_bad_field_names_its_member(self):
+        for kind, name in (("beams", "beam"), ("details", "detail")):
+            fields = {"group": 10 ** 6, "material": "cheese"}
+            if kind == "beams":
+                fields.update(a=[float("nan"), 0, 0], b=[1e9, 0, 0], roll=None, profile="none")
+            else:
+                fields.update(size=[0, 1, 1], kind="", transform=[0.0] * 16)
+            for key, value in fields.items():
+                with self.subTest(kind=kind, key=key):
+                    items = list(self.scene[kind])
+                    items[5] = dict(items[5], **{key: value})
+                    errs = validate(dict(self.scene, **{kind: items}))
+                    self.assertTrue(errs)
+                    self.assertTrue(all(e.startswith(f"{name} 5:") for e in errs), errs)
+
+    def test_a_long_member_holds_ends_along_its_whole_length(self):
+        def beam(a, b):
+            return dict(self.scene["beams"][0], a=a, b=b, tags=[])
+
+        top = 60.0
+        post = beam([0.0, 0.0, 0.0], [0.0, 0.0, top])
+        for gap, ok in ((0.2, True), (0.3, False)):
+            arms = [beam([gap, 0.0, z / 7.0], [5.0, 0.0, z / 7.0]) for z in range(7, 420, 5)]
+            scene = dict(self.scene, blocks=[], details=[], beams=[post] + arms,
+                         bounds={"min": [-9, -9, 0], "max": [9, 9, 99]},
+                         stats={"blocks": 0, "beams": len(arms) + 1, "details": 0})
+            self.assertEqual(len(validate(scene)), 0 if ok else len(arms))
+
+
 class ScaleTests(unittest.TestCase):
     def test_counts_grow_with_scale(self):
         for preset in PRESET_NAMES:

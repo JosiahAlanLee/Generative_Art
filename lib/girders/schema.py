@@ -12,6 +12,8 @@ one end.
 from __future__ import annotations
 
 import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 GROUND_TOL = 0.4          # how far above the site ground an end may sit
@@ -29,6 +31,53 @@ def _finite(*arrs):
         if not np.all(np.isfinite(a)):
             return False
     return True
+
+
+def _vectors(items, key, n):
+    out = np.array([it[key] for it in items], dtype=float)
+    if out.shape != (len(items), n) or not np.all(np.isfinite(out)):
+        raise ValueError(key)
+    return out
+
+
+def _numbers(items, key):
+    vals = [it.get(key, 0.0) for it in items]
+    return set(map(type, vals)) <= {int, float} and _finite(np.array(vals, dtype=float))
+
+
+def _known(items, key, allowed):
+    return {it.get(key) for it in items} <= set(allowed)
+
+
+def _clean_beams(beams, gids, profiles, mats, lo, hi):
+    """``(a, b, length)`` arrays when every beam passes, else ``None``.
+
+    ``None`` only means "look closer": the per-beam loop then words the errors.
+    """
+    try:
+        a, b = _vectors(beams, "a", 3), _vectors(beams, "b", 3)
+        length = np.linalg.norm(b - a, axis=1)
+        ends = np.concatenate([a, b])
+        ok = (_known(beams, "group", gids) and _known(beams, "profile", profiles)
+              and _known(beams, "material", mats) and _numbers(beams, "roll")
+              and np.all(length >= 1e-6)
+              and np.all(ends >= lo - BOUNDS_TOL) and np.all(ends <= hi + BOUNDS_TOL))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return (a, b, length) if ok else None
+
+
+def _clean_details(details, gids, mats):
+    """True when every detail passes; False sends them to the per-detail loop."""
+    try:
+        tr, size = _vectors(details, "transform", 16), _vectors(details, "size", 3)
+        return bool(_known(details, "group", gids) and _known(details, "material", mats)
+                    and all(isinstance(d.get("kind"), str) and d["kind"] for d in details)
+                    and np.all(size > 0)
+                    and np.all(tr[:, [3, 7, 11, 15]] == [0.0, 0.0, 0.0, 1.0])
+                    and np.all(np.linalg.norm(tr[:, :3], axis=1) >= 1e-12))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def validate(scene):
@@ -124,10 +173,14 @@ def validate(scene):
             errs.append(f"block {i}: yaw must be finite")
 
     # ----- beams
-    ba = np.zeros((len(beams), 3))
-    bb = np.zeros((len(beams), 3))
-    blen = np.zeros(len(beams))
-    for i, b in enumerate(beams):
+    clean = _clean_beams(beams, gids, profiles, mats, lo, hi)
+    if clean:
+        ba, bb, blen = clean
+    else:
+        ba = np.zeros((len(beams), 3))
+        bb = np.zeros((len(beams), 3))
+        blen = np.zeros(len(beams))
+    for i, b in enumerate([] if clean else beams):
         if b.get("group") not in gids:
             errs.append(f"beam {i}: unknown group {b.get('group')}")
         if b.get("profile") not in profiles:
@@ -152,7 +205,7 @@ def validate(scene):
             errs.append(f"beam {i}: roll must be finite")
 
     # ----- details
-    for i, d in enumerate(details):
+    for i, d in enumerate([] if _clean_details(details, gids, mats) else details):
         if d.get("group") not in gids:
             errs.append(f"detail {i}: unknown group {d.get('group')}")
         if d.get("material") not in mats:
@@ -190,26 +243,69 @@ def validate(scene):
 
 # ------------------------------------------------------------- support check
 
-def _union(parent, a, b):
-    while parent[a] != a:
-        parent[a] = parent[parent[a]]
-        a = parent[a]
-    while parent[b] != b:
-        parent[b] = parent[parent[b]]
-        b = parent[b]
-    if a != b:
-        parent[max(a, b)] = min(a, b)
+PAIR_CHUNK = 20000        # queries per batch, so candidate lists stay small
+SAMPLE_STEP = 1.0         # spacing of the points that stand in for a member
 
 
-def _find(parent, a):
-    while parent[a] != a:
-        parent[a] = parent[parent[a]]
-        a = parent[a]
-    return a
+def _near(tree, points, radii):
+    """Yield ``(query, found)`` index arrays: tree points within reach of each query."""
+    for lo in range(0, len(points), PAIR_CHUNK):
+        hits = tree.query_ball_point(points[lo:lo + PAIR_CHUNK], radii[lo:lo + PAIR_CHUNK],
+                                     return_sorted=False)
+        counts = np.fromiter(map(len, hits), dtype=np.int64, count=len(hits))
+        if counts.sum():
+            found = np.concatenate([h for h in hits if h]).astype(np.int64)
+            yield lo + np.repeat(np.arange(len(hits)), counts), found
+
+
+class _Links:
+    """Which members touch, as edges between node indices."""
+
+    def __init__(self, n):
+        self.n = n
+        self.edges = []
+
+    def add(self, a, b):
+        a, b = np.broadcast_arrays(np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64))
+        self.edges.append(np.stack([a, b]))
+
+    def reached(self, node):
+        """Mask of the nodes joined to ``node`` by any chain of links."""
+        a, b = np.concatenate(self.edges, axis=1)
+        graph = coo_matrix((np.ones(len(a), dtype=np.int8), (a, b)), shape=(self.n, self.n))
+        label = connected_components(graph, directed=False)[1]
+        # Keep one edge per node, so repeated calls stay cheap.
+        first = np.unique(label, return_index=True)[1]
+        self.edges = [np.stack([np.arange(self.n), first[label]])]
+        return label == label[node]
+
+
+def _ends_on_members(tree, ends, end_beam, ba, bb, blen):
+    """Yield ``(beam, end)`` where another beam's end lies along the beam.
+
+    Points every ``SAMPLE_STEP`` along a member find the candidates. One ball around the
+    whole member would also return most of the scene for a long bridge chord.
+    """
+    steps = np.maximum(np.ceil(blen / SAMPLE_STEP), 1).astype(np.int64)
+    owner = np.repeat(np.arange(len(ba)), steps + 1)
+    first = np.repeat(np.cumsum(steps + 1) - (steps + 1), steps + 1)
+    t = (np.arange(len(owner)) - first) / steps[owner]
+    points = ba[owner] + t[:, None] * (bb - ba)[owner]
+    # An end within SEG_TOL of the member is at most half a step along from some point.
+    reach = np.sqrt(SEG_TOL ** 2 + (blen / steps / 2.0) ** 2)[owner] + 1e-6
+    for q, e in _near(tree, points, reach):
+        beam = owner[q]
+        other = end_beam[e] != beam
+        beam, e = beam[other], e[other]
+        a, v = ba[beam], bb[beam] - ba[beam]
+        t = np.clip(np.sum((ends[e] - a) * v, axis=1) / np.sum(v * v, axis=1), 0.0, 1.0)
+        gap = a + t[:, None] * v - ends[e]
+        ok = np.sum(gap * gap, axis=1) <= SEG_TOL * SEG_TOL
+        yield beam[ok], e[ok]
 
 
 def _support_check(scene, lo, ground, bcenter, bsize, ba, bb, blen):
-    """Union-find over blocks+beams+ground; report members that float.
+    """Join touching blocks, beams and ground; report members that float.
 
     Order matters for speed: cheap checks (ground, shared nodes, member
     contact) run first and mark endpoints anchored; block-distance checks
@@ -221,68 +317,44 @@ def _support_check(scene, lo, ground, bcenter, bsize, ba, bb, blen):
     nB = len(ba)
     if nB == 0:
         return errs
-    parent = np.arange(nK + nB + 1)
     GROUND = nK + nB
+    links = _Links(nK + nB + 1)
 
     blk_min = bcenter - bsize / 2.0
     blk_max = bcenter + bsize / 2.0
     ends = np.concatenate([ba, bb])                       # (2 nB, 3)
     end_beam = np.concatenate([np.arange(nB), np.arange(nB)])
+    radii = np.sqrt(np.sum(bsize * bsize, axis=1)) / 2.0 + BLOCK_TOL
+
+    def join_ends_to_blocks(which):
+        """Anchor the given beam ends to every block surface they meet."""
+        if not len(which) or not nK:
+            return
+        for j, e in _near(cKDTree(ends[which]), bcenter, radii):
+            e = which[e]
+            d = np.maximum(blk_min[j] - ends[e], 0.0) + np.maximum(ends[e] - blk_max[j], 0.0)
+            ok = np.sum(d * d, axis=1) <= BLOCK_TOL * BLOCK_TOL
+            anchored[e[ok]] = True
+            links.add(nK + end_beam[e[ok]], j[ok])
 
     # 1. grounded blocks and beam ends
-    gnd_block = blk_min[:, 2] <= ground + GROUND_TOL
-    for i in np.nonzero(gnd_block)[0]:
-        _union(parent, i, GROUND)
-    gnd_end = ends[:, 2] <= ground + GROUND_TOL
-    anchored = np.zeros(len(ends), dtype=bool)
-    anchored[gnd_end] = True
-    for e in np.nonzero(gnd_end)[0]:
-        _union(parent, nK + end_beam[e], GROUND)
+    links.add(np.nonzero(blk_min[:, 2] <= ground + GROUND_TOL)[0], GROUND)
+    anchored = ends[:, 2] <= ground + GROUND_TOL
+    links.add(nK + end_beam[anchored], GROUND)
 
     # 2. beams meeting at nodes
     tree = cKDTree(ends)
-    for e, neigh in enumerate(tree.query_ball_point(ends, NODE_TOL)):
-        for m in neigh:
-            if end_beam[m] != end_beam[e]:
-                _union(parent, nK + end_beam[e], nK + end_beam[m])
+    pairs = tree.query_pairs(NODE_TOL, output_type="ndarray")
+    links.add(nK + end_beam[pairs[:, 0]], nK + end_beam[pairs[:, 1]])
 
     # 3. beam end lying on another member's length (directed per beam)
-    etree = cKDTree(ends)
-    r = blen / 2.0 + SEG_TOL
-    seg_tol2 = SEG_TOL * SEG_TOL
-    for bi in range(nB):
-        mid = (ba[bi] + bb[bi]) / 2.0
-        ax, ay, az = ba[bi]
-        vx, vy, vz = bb[bi, 0] - ax, bb[bi, 1] - ay, bb[bi, 2] - az
-        vv = vx * vx + vy * vy + vz * vz
-        for e in etree.query_ball_point(mid, r[bi]):
-            if end_beam[e] == bi:
-                continue
-            px, py, pz = ends[e]
-            t = ((px - ax) * vx + (py - ay) * vy + (pz - az) * vz) / vv
-            if t < 0.0:
-                t = 0.0
-            elif t > 1.0:
-                t = 1.0
-            dx = ax + t * vx - px
-            dy = ay + t * vy - py
-            dz = az + t * vz - pz
-            if dx * dx + dy * dy + dz * dz <= seg_tol2:
-                anchored[e] = True
-                _union(parent, nK + bi, nK + end_beam[e])
+    for beam, e in _ends_on_members(tree, ends, end_beam, ba, bb, blen):
+        anchored[e] = True
+        links.add(nK + beam, nK + end_beam[e])
 
     # 4. beam end near a block surface: only ends nothing else anchored
     # (floating members get a second chance in the repair pass below)
-    btree = cKDTree(bcenter)
-    radii = np.sqrt(np.sum(bsize * bsize, axis=1)) / 2.0 + BLOCK_TOL
-    rmax = float(radii.max())
-    for e in np.nonzero(~anchored)[0]:
-        p = ends[e]
-        for j in btree.query_ball_point(p, rmax):
-            d = np.maximum(blk_min[j] - p, 0.0) + np.maximum(p - blk_max[j], 0.0)
-            if np.dot(d, d) <= BLOCK_TOL * BLOCK_TOL:
-                anchored[e] = True
-                _union(parent, nK + end_beam[e], j)
+    join_ends_to_blocks(np.nonzero(~anchored)[0])
 
     # 5. blocks resting on blocks (chunked O(n^2) with numpy)
     tol = 0.75
@@ -295,136 +367,55 @@ def _support_check(scene, lo, ground, bcenter, bsize, ba, bb, blen):
             np.maximum(blk_min[i, 0][:, None], blk_min[:, 0][None, :])
         oy = np.minimum(blk_max[i, 1][:, None], blk_max[:, 1][None, :]) - \
             np.maximum(blk_min[i, 1][:, None], blk_min[:, 1][None, :])
-        ok = z_ok & (ox > 0.2) & (oy > 0.2)
-        for a, b in zip(*np.nonzero(ok)):
-            j = ci + a
-            if j == b:
-                continue
-            _union(parent, j, b)
+        a, b = np.nonzero(z_ok & (ox > 0.2) & (oy > 0.2))
+        links.add(ci + a, b)
 
     # 6. blocks supported by beams passing through their slab box: only
     # blocks that are still floating need it
-    ground_root = _find(parent, GROUND)
-    need = [i for i in range(nK) if _find(parent, i) != ground_root]
-    if need:
+    need = np.nonzero(~links.reached(GROUND)[:nK])[0]
+    if len(need):
         slab_lo = np.column_stack([blk_min[:, 0] - 0.35, blk_min[:, 1] - 0.35,
                                    blk_min[:, 2] - 0.8]) - 1e-4
         slab_hi = np.column_stack([blk_max[:, 0] + 0.35, blk_max[:, 1] + 0.35,
                                    blk_min[:, 2] + 0.6]) + 1e-4
-        ntree = cKDTree(bcenter[need])
-        rmax2 = float(radii[need].max()) if len(need) else 0.0
-        for bi in range(nB):
-            mid = (ba[bi] + bb[bi]) / 2.0
-            for j in ntree.query_ball_point(mid, blen[bi] / 2.0 + rmax2):
-                k = need[j]
-                if _segment_box(a=ba[bi], c=bb[bi], l=slab_lo[k], h=slab_hi[k]):
-                    _union(parent, nK + bi, k)
+        reach = blen / 2.0 + float(radii[need].max())
+        for beam, k in _near(cKDTree(bcenter[need]), (ba + bb) / 2.0, reach):
+            k = need[k]
+            ok = _segments_hit_boxes(ba[beam], bb[beam], slab_lo[k], slab_hi[k])
+            links.add(nK + beam[ok], k[ok])
 
-    # 7. repair pass: members of floating components get one more chance to
-    # reach blocks or be reached by beams (their ends may have been anchored
-    # by other members without ever touching the support chain)
-    for _ in range(2):
-        ground_root = _find(parent, GROUND)
-        float_beams = [i for i in range(nB) if _find(parent, nK + i) != ground_root]
-        float_blocks = [i for i in range(nK) if _find(parent, i) != ground_root]
-        if not float_beams and not float_blocks:
-            break
-        for bi in float_beams:
-            for e in (bi, bi + nB):
-                p = ends[e]
-                for j in btree.query_ball_point(p, rmax):
-                    d = np.maximum(blk_min[j] - p, 0.0) + np.maximum(p - blk_max[j], 0.0)
-                    if np.dot(d, d) <= BLOCK_TOL * BLOCK_TOL:
-                        anchored[e] = True
-                        _union(parent, nK + bi, j)
-        for bi in float_blocks:
-            for j in btree.query_ball_point(bcenter[bi], radii[bi] + rmax):
-                if j == bi:
-                    continue
-                u0 = blk_min[bi, 2]
-                z0, z1 = blk_min[j, 2], blk_max[j, 2]
-                if not (z0 - 0.75 <= u0 <= z1 + 0.75):
-                    continue
-                ox = min(blk_max[bi, 0], blk_max[j, 0]) - max(blk_min[bi, 0], blk_min[j, 0])
-                oy = min(blk_max[bi, 1], blk_max[j, 1]) - max(blk_min[bi, 1], blk_min[j, 1])
-                if ox > 0.2 and oy > 0.2:
-                    _union(parent, bi, j)
-        if float_blocks:
-            mtree = cKDTree((ba + bb) / 2.0)
-            lmax = float(blen.max())
-            for bi in float_blocks:
-                l = slab_lo[bi]
-                h = slab_hi[bi]
-                for m in mtree.query_ball_point(bcenter[bi], radii[bi] + 0.6 + lmax / 2.0):
-                    if _segment_box(ba[m], bb[m], l, h):
-                        _union(parent, nK + m, bi)
+    # 7. repair pass: beams of floating components get one more chance to
+    # reach blocks (their ends may have been anchored by other members
+    # without ever touching the support chain). Steps 5 and 6 already tried
+    # everything that could hold up a floating block.
+    float_beams = np.nonzero(~links.reached(GROUND)[nK:GROUND])[0]
+    join_ends_to_blocks(np.concatenate([float_beams, float_beams + nB]))
 
     # 8. every block reaches ground
-    ground_root = _find(parent, GROUND)
-    for i in range(nK):
-        if _find(parent, i) != ground_root:
-            errs.append(f"block {i}: no support path to the ground")
+    supported = links.reached(GROUND)
+    for i in np.nonzero(~supported[:nK])[0]:
+        errs.append(f"block {i}: no support path to the ground")
 
     # 9. every beam: anchored at >= 1 end; connected to ground unless free
-    for i in range(nB):
-        if not (anchored[i] or anchored[i + nB]):
+    held = anchored[:nB] | anchored[nB:]
+    for i in np.nonzero(~held | ~supported[nK:GROUND])[0]:
+        if not held[i]:
             errs.append(f"beam {i}: neither end meets a block, ground or member")
             continue
         tags = scene["beams"][i].get("tags") or []
-        if not any(t in FREE_TAGS for t in tags) and _find(parent, nK + i) != ground_root:
+        if not any(t in FREE_TAGS for t in tags):
             errs.append(f"beam {i}: member chain does not reach the ground")
     return errs
 
 
-def _segment_box(a, c, l, h):
-    """Does segment a->c intersect AABB [l, h]? (slab method, one box.)"""
-    ax, ay, az = a
-    cx, cy, cz = c
-    if (l[0] <= ax <= h[0] and l[1] <= ay <= h[1] and l[2] <= az <= h[2]) or \
-       (l[0] <= cx <= h[0] and l[1] <= cy <= h[1] and l[2] <= cz <= h[2]):
-        return True
-    t0, t1 = 0.0, 1.0
-    for (a0, c0, l0, h0) in ((ax, cx, l[0], h[0]), (ay, cy, l[1], h[1]), (az, cz, l[2], h[2])):
-        da = c0 - a0
-        if -1e-12 < da < 1e-12:
-            if a0 < l0 or a0 > h0:
-                return False
-            continue
-        t0c = (l0 - a0) / da
-        t1c = (h0 - a0) / da
-        if t0c > t1c:
-            t0c, t1c = t1c, t0c
-        if t0c > t0:
-            t0 = t0c
-        if t1c < t1:
-            t1 = t1c
-    return t0 <= t1
-
-
-
-
-def _segment_box_hits(a, c, lo, hi):
-    """Segment vs AABB test: which segments intersect which boxes (slab method)."""
+def _segments_hit_boxes(a, c, lo, hi):
+    """Row by row: does segment a->c intersect AABB [lo, hi]? (slab method)"""
     d = c - a
-    out = np.zeros((len(a), len(lo)), dtype=bool)
-    for bi in range(len(lo)):
-        l = lo[bi]
-        h = hi[bi]
-        t0 = np.zeros(len(a))
-        t1 = np.ones(len(a))
-        ok = np.ones(len(a), dtype=bool)
-        for ax in range(3):
-            da = d[:, ax]
-            na = np.abs(da) < 1e-12
-            with np.errstate(divide="ignore", invalid="ignore"):
-                t0c = np.where(na, 0.0, (l[ax] - a[:, ax]) / da)
-                t1c = np.where(na, 0.0, (h[ax] - a[:, ax]) / da)
-            t0 = np.maximum(t0, np.minimum(t0c, t1c))
-            t1 = np.minimum(t1, np.maximum(t0c, t1c))
-            ok &= (~na) | ((a[:, ax] >= l[ax]) & (a[:, ax] <= h[ax]))
-        pin = ((a[:, 0] >= l[0]) & (a[:, 0] <= h[0]) & (a[:, 1] >= l[1]) &
-               (a[:, 1] <= h[1]) & (a[:, 2] >= l[2]) & (a[:, 2] <= h[2]))
-        cin = ((c[:, 0] >= l[0]) & (c[:, 0] <= h[0]) & (c[:, 1] >= l[1]) &
-               (c[:, 1] <= h[1]) & (c[:, 2] >= l[2]) & (c[:, 2] <= h[2]))
-        out[:, bi] = (ok & (t0 <= t1)) | pin | cin
-    return out
+    flat = np.abs(d) < 1e-12
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t0, t1 = (lo - a) / d, (hi - a) / d
+    enter = np.where(flat, 0.0, np.minimum(t0, t1)).max(axis=1)
+    leave = np.where(flat, 1.0, np.maximum(t0, t1)).min(axis=1)
+    beside = np.any(flat & ((a < lo) | (a > hi)), axis=1)
+    holds_end = np.all((a >= lo) & (a <= hi), axis=1) | np.all((c >= lo) & (c <= hi), axis=1)
+    return holds_end | (~beside & (np.maximum(enter, 0.0) <= np.minimum(leave, 1.0)))
