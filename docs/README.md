@@ -40,6 +40,7 @@ Browse by what you want to make. Each project or family guide contains its setup
 | [Fields and figure growth](../techniques/02-fields-growth/README.md) | Trace networks, flowing contours and sketch-like figure edges |
 | [Compositing](../techniques/05-compositing/README.md) | Bring raster figures into drawn pages |
 | [Plotter and SVG](../techniques/06-plotter-export/README.md) | Physical pen paths, ink layers and single-stroke lettering |
+| [Photo engraving](../techniques/18-photo-engraving/README.md) | Draw your own photograph in pen strokes that follow its forms |
 | [Page finishing](../techniques/07-page-finishing/README.md) | Vellum, specks and sparse pen flourishes |
 | [thi.ng ports](../techniques/15-thing-ports/README.md) | Raster halftones, stipples, sketchy passes, curves and distance-field figures |
 
