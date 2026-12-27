@@ -9,6 +9,7 @@ Generative drawings, Blender scenes and reusable techniques for pen plotting and
 | To… | Open |
 | --- | --- |
 | Render through a local GUI | [Plot workbench](workbench/README.md) — Driftless Plates, Farm Remnants and an Infernal pipeline adapter |
+| Engrave your own photograph | [Photo engraving](techniques/18-photo-engraving/README.md) — one command from a JPEG to a pen-ready SVG |
 | Run a first example | [Getting started](docs/GETTING_STARTED.md) — setup and runnable commands |
 | Browse projects and visual families | [Project guide](docs/README.md) — scenes, plants, techniques and research |
 | Find an individual technique or source | [Technique catalog](CATALOG.md) — effects, implementation links and status |

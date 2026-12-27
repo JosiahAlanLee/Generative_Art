@@ -1418,5 +1418,24 @@
       "write_csv",
       "write_vastish_sequence"
     ]
+  },
+  {
+    "id": "photo-engraving",
+    "title": "Photograph to form-following strokes",
+    "family": "18-photo-engraving",
+    "status": "collection",
+    "use": "Engrave a photograph as evenly spaced pen strokes along its own directions, with tone from spacing",
+    "guide": "techniques/18-photo-engraving/README.md",
+    "sources": [
+      "lib/photo_engraving/engrave.py",
+      "lib/photo_engraving/__main__.py"
+    ],
+    "symbols": [
+      "engrave",
+      "Settings",
+      "Engraving",
+      "read_tone",
+      "page_size"
+    ]
   }
 ]
